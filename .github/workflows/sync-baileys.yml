@@ -1,0 +1,128 @@
+name: Sync Official Baileys
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-baileys
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_TOKEN || github.token }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Sync official Baileys into main
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CURRENT_VERSION=$(tr -d '[:space:]' < .baileys-version 2>/dev/null || node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version || '')")
+          LATEST_VERSION=$(npm view baileys version | tr -d '[:space:]')
+
+          if [ -z "$LATEST_VERSION" ]; then
+            exit 1
+          fi
+
+          if [ "$CURRENT_VERSION" = "$LATEST_VERSION" ]; then
+            exit 0
+          fi
+
+          rm -rf /tmp/baileys-sync
+          mkdir -p /tmp/baileys-sync/pack-base /tmp/baileys-sync/pack-latest /tmp/baileys-sync/base /tmp/baileys-sync/latest
+
+          TGZ_BASE=$(cd /tmp/baileys-sync/pack-base && npm pack "baileys@$CURRENT_VERSION" | tail -n 1)
+          tar -xzf "/tmp/baileys-sync/pack-base/$TGZ_BASE" -C /tmp/baileys-sync/base --strip-components=1
+          find /tmp/baileys-sync/base -type f -name '*.d.ts' -delete
+
+          TGZ_LATEST=$(cd /tmp/baileys-sync/pack-latest && npm pack "baileys@$LATEST_VERSION" | tail -n 1)
+          tar -xzf "/tmp/baileys-sync/pack-latest/$TGZ_LATEST" -C /tmp/baileys-sync/latest --strip-components=1
+          find /tmp/baileys-sync/latest -type f -name '*.d.ts' -delete
+
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { spawnSync } from 'node:child_process';
+
+          const baseDir = '/tmp/baileys-sync/base';
+          const latestDir = '/tmp/baileys-sync/latest';
+
+          function listFiles(dir, prefix = '') {
+            const results = [];
+            if (!fs.existsSync(dir)) return results;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                results.push(...listFiles(full, rel));
+              } else if (entry.isFile()) {
+                results.push(rel);
+              }
+            }
+            return results;
+          }
+
+          function filesEqual(a, b) {
+            return fs.readFileSync(a).equals(fs.readFileSync(b));
+          }
+
+          const baseFiles = new Set(listFiles(baseDir));
+          const latestFiles = new Set(listFiles(latestDir));
+
+          for (const rel of latestFiles) {
+            if (rel.startsWith('.github/')) continue;
+
+            const basePath = path.join(baseDir, rel);
+            const latestPath = path.join(latestDir, rel);
+            const inBase = baseFiles.has(rel);
+            const inMain = fs.existsSync(rel);
+
+            if (inMain && inBase) {
+              if (filesEqual(basePath, latestPath)) {
+                continue;
+              }
+              if (filesEqual(rel, basePath)) {
+                fs.copyFileSync(latestPath, rel);
+              } else {
+                spawnSync('git', ['merge-file', '--ours', rel, basePath, latestPath], {
+                  encoding: 'utf8'
+                });
+              }
+            } else if (!inMain && !inBase) {
+              fs.mkdirSync(path.dirname(rel), { recursive: true });
+              fs.copyFileSync(latestPath, rel);
+            }
+          }
+
+          for (const rel of baseFiles) {
+            if (latestFiles.has(rel) || rel.startsWith('.github/')) continue;
+            if (fs.existsSync(rel) && filesEqual(rel, path.join(baseDir, rel))) {
+              fs.unlinkSync(rel);
+            }
+          }
+          EOF
+
+          printf '%s\n' "$LATEST_VERSION" > .baileys-version
+
+          git config user.name "naut21"
+          git config user.email "meadonix@gmail.com"
+          git add -A
+
+          if ! git diff --cached --quiet; then
+            git commit -m "update"
+            git push origin main
+          fi
