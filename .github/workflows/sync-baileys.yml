@@ -11,7 +11,7 @@ on:
       - .github/scripts/sync-baileys.sh
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: sync-baileys
@@ -37,11 +37,17 @@ jobs:
 
       - name: Publish verified changes
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Missing repository secret GH_TOKEN}"
+          if [[ "$(gh api user --jq .login)" != naut21 ]]; then
+            echo "::error::GH_TOKEN must belong to naut21"
+            exit 1
+          fi
           if git diff --cached --quiet; then exit 0; fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m "Sync Baileys at $(cut -c1-12 .baileys-commit)"
+          git config user.name 'naut21'
+          git config user.email 'meadonix@gmail.com'
+          git commit -m "update"
           gh auth setup-git
           git push origin HEAD:main
