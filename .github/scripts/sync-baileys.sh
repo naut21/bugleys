@@ -4,7 +4,11 @@ set -euo pipefail
 upstream=https://github.com/WhiskeySockets/Baileys.git
 base=$(cat .baileys-commit)
 [[ $base =~ ^[a-f0-9]{40}$ ]]
-git diff --quiet && git diff --cached --quiet || { echo "Dirty checkout"; exit 1; }
+head=$(git rev-parse HEAD)
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "Dirty checkout: run this script from a clean checkout"
+  exit 1
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git clone --quiet --depth 1 --branch master "$upstream" "$tmp/latest"
@@ -53,8 +57,20 @@ snapshot latest
 git diff --binary --no-renames "$(cat "$tmp/base.tree")" "$(cat "$tmp/latest.tree")" > "$tmp/update.patch"
 if [[ -s "$tmp/update.patch" ]]; then
   if ! git apply --3way --whitespace=nowarn "$tmp/update.patch"; then
+    if [[ -n "$(git ls-files -u)" ]]; then
+      # A textual merge is not enough for these files: choosing ours or theirs
+      # can leave calls to functions that are not defined. Never publish that
+      # state or advance the pin. Restore the last good checkout and let the
+      # scheduled workflow finish with a visible warning instead of a failure.
+      echo "::warning::Semantic merge conflicts detected; leaving main unchanged and keeping Baileys at $base"
+      git status --short
+      git reset --hard "$head"
+      git clean -fd
+      echo "Sync skipped safely; no files or .baileys-commit were changed"
+      exit 0
+    fi
     git status --short
-    echo "::error::Cannot merge Baileys cleanly. Resolve conflicts before advancing .baileys-commit."
+    echo "::error::Unable to apply the Baileys update"
     exit 1
   fi
 fi
