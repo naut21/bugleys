@@ -20,7 +20,7 @@ fi
 
 git -C "$tmp/latest" fetch --depth 1 origin "$base"
 git -C "$tmp/latest" worktree add --detach "$tmp/base" "$base"
-npm install --prefix "$tmp/tools" --ignore-scripts --no-audit --no-fund typescript@5.9.3 tsc-esm-fix@3.1.2
+npm install --prefix "$tmp/tools" --ignore-scripts --no-audit --no-fund acorn@8.15.0 typescript@5.9.3 tsc-esm-fix@3.1.2
 
 # Build both revisions identically so only upstream changes enter the patch.
 snapshot() (
@@ -53,107 +53,41 @@ JS
 repo=$(git rev-parse --absolute-git-dir)
 snapshot base
 snapshot latest
+# Ignore upstream JS edits that only change comments or formatting.
+# Compare both compiled trees before applying any changes to the fork.
+node - "$tmp" <<'JS'
+const { execFileSync } = require('node:child_process')
+const fs = require('node:fs')
+const tmp = process.argv[2]
+const { parse } = require(tmp + '/tools/node_modules/acorn')
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8' })
+const tree = name => fs.readFileSync(tmp + '/' + name + '.tree', 'utf8').trim()
+const changed = git('diff', '--no-renames', '--diff-filter=M', '--name-only', '-z',
+                    tree('base'), tree('latest'), '--', 'lib/*.js')
+function program(dir, file) {
+  const source = fs.readFileSync(tmp + '/' + dir + '-dist/' + file, 'utf8')
+  const ast = parse(source, { ecmaVersion: 'latest', sourceType: 'module' })
+  return JSON.stringify(ast, (key, value) => {
+    if (key === 'start' || key === 'end') return undefined
+    return typeof value === 'bigint' ? String(value) : value
+  })
+}
+process.env.GIT_INDEX_FILE = tmp + '/latest.index'
+let skipped = 0
+for (const file of changed.split('\0').filter(Boolean)) {
+  if (program('base', file) !== program('latest', file)) continue
+  git('reset', '-q', tree('base'), '--', file)
+  skipped++
+}
+console.log('Unchanged JS programs skipped:', skipped)
+fs.writeFileSync(tmp + '/latest.tree', git('write-tree'))
+JS
 git diff --binary --no-renames "$(cat "$tmp/base.tree")" "$(cat "$tmp/latest.tree")" > "$tmp/update.patch"
 if [[ -s "$tmp/update.patch" ]]; then
   if ! git apply --3way --whitespace=nowarn "$tmp/update.patch"; then
-    # One-time port of the fork's group cache, retries, pairing and encoder.
-    # Never reuse these resolutions on different inputs.
-    if [[ $base != 4203cf94bd27257d678c90d38ec49953c852bbdd || $latest != 7910fc0ce39cf2fed3f0dc590fe37de20069859b ]]; then
-      git status --short
-      echo '::error::Baileys merge failed. Resolve conflicts before advancing .baileys-commit.'
-      exit 1
-    fi
-    python3 - <<'PY'
-from pathlib import Path
-from subprocess import check_output, run
-from textwrap import indent
-
-def git(*args):
-    return check_output(['git', *args]).decode()
-
-files = ['Socket/groups', 'Socket/messages-recv', 'Socket/messages-send',
-         'Socket/socket', 'Utils/decode-wa-message', 'WABinary/encode']
-paths = ['lib/' + name + '.js' for name in files]
-if git('diff', '--name-only', '--diff-filter=U').splitlines() != paths:
-    raise SystemExit('Unexpected conflicts')
-expected = 'cf40c856e7b6 935a0d86c223 108f8364a540 fc9ec5397763 0ab9465696d7 e9c241381235'
-if [git('rev-parse', ':2:' + p)[:12] for p in paths] != expected.split():
-    raise SystemExit('Fork changed since review')
-
-def block(s, start, end):
-    i = s.index(start)
-    return s[i:s.index(end, i + len(start))]
-
-def edit(a, b):
-    global s
-    if s.count(a) != 1:
-        raise SystemExit('Unexpected context in ' + path + ': ' + a[:60])
-    s = s.replace(a, b)
-
-for name, path in zip(files, paths):
-    old = git('show', ':2:' + path)
-    s = git('show', ':3:' + path)
-    if name == 'Socket/groups':
-        s = ''.join(old.splitlines(True)[:2]) + s
-        start = '    const groupQuery ='
-        edit(block(s, start, '    const groupMetadata ='), block(old, start, '    const fetchMetadata ='))
-        edit('const groupMetadata = async', 'const fetchMetadata = async')
-        end = '    const groupFetchAllParticipating ='
-        edit(end, block(old, '    const ttl =', end) + end)
-    elif name == 'Socket/messages-recv':
-        end = '    const msgRetryCache ='
-        queue = block(old, '    const groupRetries =', end)
-        edit(block(s, '    const attemptRetryRequest =', end), queue.replace('sendMessageAck(job[0], NACK_REASONS.UnhandledError)', 'sendMessageAck(job[0])'))
-        edit('if (!retrySent && ws.isOpen)', 'if (retrySent === false && ws.isOpen)')
-        for event in ['Socket', 'Connection']:
-            hook = 'register' + event + 'EndHandler(() => {'
-            edit(hook, hook + '\n        clearGroupRetryDelays();')
-    elif name == 'Socket/messages-send':
-        s = old.splitlines(True)[0] + s
-        end = '    const resolveGroupDirectRecipients ='
-        edit(end, block(old, '    const groupSendCache =', end) + end)
-        edit('const getUSyncDevices = async (jids, useCache, ignoreZeroDevices) => {',
-             'const getUSyncDevices = async (jids, useCache, ignoreZeroDevices, cacheJid) => {')
-        parse = block(s, '        const requests = jids', '        let mgetDevices;')
-        edit(parse, """        const parse = jids => {
-            const deviceResults = [];
-""" + indent(parse, '    ') + """            return { requests, explicit: deviceResults };
-        };
-        const { requests, explicit } = cacheJid && groupSendCache
-            ? groupSendCache.prepare(cacheJid, jids, parse) : parse(jids);
-        deviceResults.push(...explicit);
-""")
-        edit('await (async () => {', 'let groupWatch;\n        await (async () => {')
-        start = '                const [groupResult, memoryResult]'
-        edit(block(s, start, '                    })(),') + '                    })(),', """                const allowCache = isGroup && !groupDirectReceivers && useCachedGroupMetadata;
-                if (isGroup) groupWatch = groupSendCache?.watch(jid);
-                const [groupResult, memoryResult] = await Promise.allSettled([
-                    isGroup ? getGroupMetadataForSend(jid, allowCache) : undefined,""")
-        edit('const groupData = groupResult.value;', """let groupData = groupResult.value;
-                if (groupWatch?.changed) {
-                    groupWatch.changed = false;
-                    groupData = await getGroupMetadataForSend(jid);
-                }""")
-        edit('getUSyncDevices(participantsList, !!useUserDevicesCache, false)', 'getUSyncDevices(participantsList, !!useUserDevicesCache, false, allowCache ? jid : undefined)')
-        edit('            if (trackParentAck) {\n                await sendWithAckTracking(stanza, !!awaitServerAck, true);', """            if (groupWatch?.changed)
-                throw new Boom('Group changed while preparing message', { statusCode: 409 });
-            if (trackParentAck) {
-                await sendWithAckTracking(stanza, !!awaitServerAck, true);""")
-        edit('        })();\n        return msgId;', '        })().finally(() => groupWatch?.done());\n        return msgId;')
-    elif name == 'Socket/socket':
-        start = '        const pairingCode = customPairingCode'
-        edit(block(s, start, '            throw'), block(old, start, '            throw'))
-    elif name == 'Utils/decode-wa-message':
-        end = '                    try {'
-        edit(block(s, '                    const decryptionJid =', end), block(old, '                    const groupCipher =', end))
-    elif name == 'WABinary/encode':
-        start = 'export const encodeBinaryNode ='
-        s = s[:s.index(start)] + old[old.index(start):]
-        edit('const decodedJid = jidDecode(str);', 'const decodedJid = getLosslessJid(str);')
-        edit('const tokenIndex = TOKEN_MAP[str];', 'const tokenIndex = Object.prototype.hasOwnProperty.call(TOKEN_MAP, str) ? TOKEN_MAP[str] : undefined;')
-    Path(path).write_text(s)
-run(['git', 'add', '--', *paths], check=True)
-PY
+    git status --short
+    echo '::error::Baileys merge failed. Resolve conflicts before advancing .baileys-commit.'
+    exit 1
   fi
 fi
 node -p 'require("./package.json").version' > .baileys-version
