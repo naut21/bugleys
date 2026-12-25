@@ -108,6 +108,27 @@ function normalize(file, source) {
   if (ast(source) !== ast(clean)) throw Error('Normalization would change the program')
   return clean
 }
+function tokens(source) {
+  const list = []
+  parse(source, { ecmaVersion: 'latest', sourceType: 'module', onToken: list })
+  let offset = 0
+  return list.map(({ end }) => {
+    const part = JSON.stringify(source.slice(offset, end))
+    offset = end
+    return part
+  }).join('\n') + '\n'
+}
+function mergeText(sources, algorithm, encode = value => value) {
+  const inputs = sources.map((source, i) => {
+    const target = path.join(tmp, 'merge-' + i + '.js')
+    fs.writeFileSync(target, encode(source))
+    return target
+  })
+  const merge = spawnSync('git', ['merge-file', '-p', '-q', '--diff-algorithm=' + algorithm, ...inputs], {
+    encoding: 'utf8', maxBuffer: 32 * 1024 * 1024
+  })
+  return merge.status === 0 ? merge.stdout : null
+}
 for (const file of conflicts) {
   if (!file.startsWith('lib/') || !file.endsWith('.js')) continue
   try {
@@ -117,16 +138,15 @@ for (const file of conflicts) {
     if (o === t || b === t) result = ours
     else if (b === o) result = theirs
     else {
-      const inputs = [ours, base, theirs].map((source, i) => {
-        const target = path.join(tmp, 'merge-' + i + '.js')
-        fs.writeFileSync(target, normalize(file, source))
-        return target
-      })
-      const merge = spawnSync('git', ['merge-file', '-p', '-q', '--diff-algorithm=histogram', ...inputs], {
-        encoding: 'utf8', maxBuffer: 32 * 1024 * 1024
-      })
-      if (merge.status !== 0) continue
-      result = merge.stdout
+      const sources = [ours, base, theirs].map(source => normalize(file, source))
+      result = mergeText(sources, 'histogram') ?? mergeText(sources, 'patience')
+      if (result === null) {
+        const a = mergeText(sources, 'histogram', tokens)
+        const b = mergeText(sources, 'patience', tokens)
+        if (a === null || a !== b) continue
+        result = a.trimEnd().split('\n').map(line => JSON.parse(line)).join('')
+        if (tokens(result) !== a) continue
+      }
       ast(result)
     }
     fs.writeFileSync(file, result)
