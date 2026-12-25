@@ -67,7 +67,7 @@
     "long": "^5.2.3",
     "lru-cache": "^11.1.0",
     "pino": "^9.6",
-    "protococktail": "^3.1058448691.0",
+    "protococktail": "^3.1060740457.0",
     "baileys-core": "^0.6.1",
     "libsignal": "^7.0.1",
     "ws": "^8.21.0"
