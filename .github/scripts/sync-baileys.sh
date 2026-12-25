@@ -84,10 +84,64 @@ fs.writeFileSync(tmp + '/latest.tree', git('write-tree'))
 JS
 git diff --binary --no-renames "$(cat "$tmp/base.tree")" "$(cat "$tmp/latest.tree")" > "$tmp/update.patch"
 if [[ -s "$tmp/update.patch" ]]; then
-  if ! git apply --3way --whitespace=nowarn "$tmp/update.patch"; then
-    git status --short
-    echo '::error::Baileys merge failed. Resolve conflicts before advancing .baileys-commit.'
-    exit 1
+  if ! git apply --3way --whitespace=nowarn "$tmp/update.patch" 2>&1 | tee "$tmp/apply.log"; then
+    if grep -Eq '^(error|fatal):' "$tmp/apply.log"; then
+      exit 1
+    fi
+    node - "$tmp" <<'JS'
+const { execFileSync, spawnSync } = require('node:child_process')
+const fs = require('node:fs')
+const path = require('node:path')
+const tmp = process.argv[2]
+const { parse } = require(tmp + '/tools/node_modules/acorn')
+const ts = require(tmp + '/tools/node_modules/typescript')
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
+const conflicts = git('diff', '--name-only', '--diff-filter=U', '-z').split('\0').filter(Boolean)
+if (!conflicts.length) throw Error('Patch application failed without a merge conflict')
+const ast = source => JSON.stringify(parse(source, { ecmaVersion: 'latest', sourceType: 'module' }), function (key, value) {
+  if (key === 'start' || key === 'end' || (key === 'raw' && this.type === 'Literal')) return undefined
+  return typeof value === 'bigint' ? String(value) : value
+})
+const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed })
+function normalize(file, source) {
+  const clean = printer.printFile(ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS))
+  if (ast(source) !== ast(clean)) throw Error('Normalization would change the program')
+  return clean
+}
+for (const file of conflicts) {
+  if (!file.startsWith('lib/') || !file.endsWith('.js')) continue
+  try {
+    const [base, ours, theirs] = [1, 2, 3].map(stage => git('show', ':' + stage + ':' + file))
+    const b = ast(base), o = ast(ours), t = ast(theirs)
+    let result
+    if (o === t || b === t) result = ours
+    else if (b === o) result = theirs
+    else {
+      const inputs = [ours, base, theirs].map((source, i) => {
+        const target = path.join(tmp, 'merge-' + i + '.js')
+        fs.writeFileSync(target, normalize(file, source))
+        return target
+      })
+      const merge = spawnSync('git', ['merge-file', '-p', '-q', '--diff-algorithm=histogram', ...inputs], {
+        encoding: 'utf8', maxBuffer: 32 * 1024 * 1024
+      })
+      if (merge.status !== 0) continue
+      result = merge.stdout
+      ast(result)
+    }
+    fs.writeFileSync(file, result)
+    git('add', '--', file)
+    console.log('Resolved format/independent edits:', file)
+  } catch (error) {
+    console.log('Manual review required:', file, error.message)
+  }
+}
+if (git('diff', '--name-only', '--diff-filter=U').trim()) {
+  console.error('::error::Unresolved semantic conflicts; .baileys-commit will not advance')
+  console.error(git('diff', '--name-only', '--diff-filter=U'))
+  process.exitCode = 1
+}
+JS
   fi
 fi
 node -p 'require("./package.json").version' > .baileys-version
