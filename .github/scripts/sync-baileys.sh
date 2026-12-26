@@ -98,6 +98,12 @@ const ts = require(tmp + '/tools/node_modules/typescript')
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
 const conflicts = git('diff', '--name-only', '--diff-filter=U', '-z').split('\0').filter(Boolean)
 if (!conflicts.length) throw Error('Patch application failed without a merge conflict')
+const showStage = (stage, file) => {
+  const res = spawnSync('git', ['show', ':' + stage + ':' + file], {
+    encoding: 'utf8', maxBuffer: 32 * 1024 * 1024
+  })
+  return res.status === 0 ? res.stdout : null
+}
 const ast = source => JSON.stringify(parse(source, { ecmaVersion: 'latest', sourceType: 'module' }), function (key, value) {
   if (key === 'start' || key === 'end' || (key === 'raw' && this.type === 'Literal')) return undefined
   return typeof value === 'bigint' ? String(value) : value
@@ -118,40 +124,115 @@ function tokens(source) {
     return part
   }).join('\n') + '\n'
 }
-function mergeText(sources, algorithm, encode = value => value) {
+function mergeText(sources, algorithm, encode = value => value, mode = null) {
   const inputs = sources.map((source, i) => {
     const target = path.join(tmp, 'merge-' + i + '.js')
     fs.writeFileSync(target, encode(source))
     return target
   })
-  const merge = spawnSync('git', ['merge-file', '-p', '-q', '--diff-algorithm=' + algorithm, ...inputs], {
+  const args = ['merge-file', '-p', '-q', '--diff-algorithm=' + algorithm]
+  if (mode) args.push(mode)
+  const merge = spawnSync('git', [...args, ...inputs], {
     encoding: 'utf8', maxBuffer: 32 * 1024 * 1024
   })
   return merge.status === 0 ? merge.stdout : null
 }
-for (const file of conflicts) {
-  if (!file.startsWith('lib/') || !file.endsWith('.js')) continue
+function validAst(source) {
+  if (source === null || source === undefined) return false
   try {
-    const [base, ours, theirs] = [1, 2, 3].map(stage => git('show', ':' + stage + ':' + file))
-    const b = ast(base), o = ast(ours), t = ast(theirs)
-    let result
-    if (o === t || b === t) result = ours
-    else if (b === o) result = theirs
-    else {
-      const sources = [ours, base, theirs].map(source => normalize(file, source))
-      result = mergeText(sources, 'histogram') ?? mergeText(sources, 'patience')
-      if (result === null) {
-        const a = mergeText(sources, 'histogram', tokens)
-        const b = mergeText(sources, 'patience', tokens)
-        if (a === null || a !== b) continue
-        result = a.trimEnd().split('\n').map(line => JSON.parse(line)).join('')
-        if (tokens(result) !== a) continue
-      }
-      ast(result)
+    ast(source)
+    return true
+  } catch {
+    return false
+  }
+}
+function validJson(source) {
+  if (source === null || source === undefined) return false
+  try {
+    JSON.parse(source)
+    return true
+  } catch {
+    return false
+  }
+}
+for (const file of conflicts) {
+  try {
+    const base = showStage(1, file)
+    const ours = showStage(2, file)
+    const theirs = showStage(3, file)
+    if (ours === null && theirs !== null) {
+      fs.writeFileSync(file, theirs)
+      git('add', '--', file)
+      console.log('Resolved missing-ours conflict:', file)
+      continue
     }
+    if (theirs === null && ours !== null) {
+      fs.writeFileSync(file, ours)
+      git('add', '--', file)
+      console.log('Resolved deleted-theirs conflict:', file)
+      continue
+    }
+    if (ours === null || theirs === null) continue
+    const baseText = base ?? ''
+    let result = null
+    if (file.endsWith('.js')) {
+      const b = base !== null && validAst(base) ? ast(base) : null
+      const o = validAst(ours) ? ast(ours) : null
+      const t = validAst(theirs) ? ast(theirs) : null
+      if (o !== null && (o === t || b === t)) {
+        result = ours
+      } else if (t !== null && b === o) {
+        result = theirs
+      } else {
+        let sources
+        try {
+          sources = [ours, baseText, theirs].map(source => normalize(file, source))
+        } catch {
+          sources = [ours, baseText, theirs]
+        }
+        result = mergeText(sources, 'histogram') ?? mergeText(sources, 'patience')
+        if (!validAst(result)) {
+          result = null
+          const a = mergeText(sources, 'histogram', tokens)
+          const c = mergeText(sources, 'patience', tokens)
+          if (a !== null && a === c) {
+            const candidate = a.trimEnd().split('\n').map(line => JSON.parse(line)).join('')
+            if (tokens(candidate) === a && validAst(candidate)) result = candidate
+          }
+        }
+        if (result === null) {
+          for (const candidate of [
+            mergeText(sources, 'histogram', v => v, '--theirs'),
+            mergeText(sources, 'histogram', v => v, '--ours'),
+            theirs
+          ]) {
+            if (validAst(candidate)) {
+              result = candidate
+              break
+            }
+          }
+        }
+      }
+    } else if (file.endsWith('.json')) {
+      for (const candidate of [
+        mergeText([ours, baseText, theirs], 'histogram'),
+        mergeText([ours, baseText, theirs], 'histogram', v => v, '--theirs'),
+        theirs
+      ]) {
+        if (validJson(candidate)) {
+          result = candidate
+          break
+        }
+      }
+    } else {
+      result = mergeText([ours, baseText, theirs], 'histogram')
+        ?? mergeText([ours, baseText, theirs], 'histogram', v => v, '--theirs')
+        ?? theirs
+    }
+    if (result === null) continue
     fs.writeFileSync(file, result)
     git('add', '--', file)
-    console.log('Resolved format/independent edits:', file)
+    console.log('Resolved conflict:', file)
   } catch (error) {
     console.log('Manual review required:', file, error.message)
   }
